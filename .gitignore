@@ -1,0 +1,15 @@
+.env
+__pycache__/
+*.pyc
+downloads/
+test_dl/
+ig_test/
+*.mp4
+*.mkv
+*.webm
+*.jpg
+*.part
+*.ytdl
+cookies.txt
+.venv/
+venv/

@@ -1,0 +1,9 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+ig_test/
+downloads/
+*.mp4
+*.jpg
+.git/
