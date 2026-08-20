@@ -21,7 +21,7 @@ import httpx
 from dotenv import load_dotenv
 from telegram import InputMediaPhoto, Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import NetworkError, TimedOut
+from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
@@ -29,7 +29,10 @@ from yt_dlp.utils import DownloadError
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-INSTAGRAM_SESSIONID = os.getenv("INSTAGRAM_SESSIONID", "").strip()
+
+DATA_DIR = Path(__file__).resolve().parent / "data"
+IG_COOKIE_STORE = DATA_DIR / "instagram_cookies.json"
+_ig_cookies: dict[str, str] = {}
 
 TELEGRAM_MAX_BYTES = 49 * 1024 * 1024
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -50,8 +53,21 @@ START_TEXT = (
     "<b>eng yuqori sifatda</b> yuklab beraman.\n\n"
     "<b>Qo'llab-quvvatlanadi:</b>\n"
     "• YouTube video / Shorts\n"
-    "• Instagram Reels / post / rasm / story\n\n"
+    "• Instagram Reels / post / rasm\n"
+    "• Instagram story — avval <code>/cookie</code> kerak\n\n"
     "Shunchaki linkni shu yerga tashlang."
+)
+
+STORY_LOGIN_TEXT = (
+    "Instagram <b>story</b> uchun login shart. Bir marta sozlang:\n\n"
+    "1. Kompyuterda Chrome da <b>instagram.com</b> ga kiring.\n"
+    "2. Klaviaturada <b>F12</b> bosing.\n"
+    "3. <b>Application</b> → <b>Cookies</b> → <b>https://www.instagram.com</b>\n"
+    "4. <code>sessionid</code> qatoridagi Value ni nusxalang.\n"
+    "5. Botga yuboring:\n"
+    "<code>/cookie sessionid_qiymati</code>\n\n"
+    "Keyin story linkini qayta tashlang.\n"
+    "Cookie xabaringizni o‘zingiz o‘chirib tashlang."
 )
 
 
@@ -119,16 +135,75 @@ def extract_urls(text: str) -> list[str]:
     return found
 
 
+class InstagramLoginNeeded(Exception):
+    pass
+
+
+def load_ig_cookies() -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    env_sid = os.getenv("INSTAGRAM_SESSIONID", "").strip()
+    if env_sid:
+        cookies["sessionid"] = env_sid
+    if IG_COOKIE_STORE.exists():
+        try:
+            data = json.loads(IG_COOKIE_STORE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for key, value in data.items():
+                    if value:
+                        cookies[str(key)] = str(value)
+        except Exception:
+            pass
+    _ig_cookies.clear()
+    _ig_cookies.update(cookies)
+    return _ig_cookies
+
+
+def save_ig_cookies(cookies: dict[str, str]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    IG_COOKIE_STORE.write_text(json.dumps(cookies, indent=2), encoding="utf-8")
+    _ig_cookies.clear()
+    _ig_cookies.update(cookies)
+
+
+def parse_cookie_blob(text: str) -> dict[str, str]:
+    raw = text.strip()
+    found: dict[str, str] = {}
+    if "=" in raw or ";" in raw:
+        for part in re.split(r"[;\n]+", raw):
+            if "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            key = key.strip().lower().split()[-1]
+            value = value.strip().strip('"').strip("'")
+            if key in {"sessionid", "ds_user_id", "csrftoken"} and value:
+                found[key] = value
+        return found
+    if re.fullmatch(r"[A-Za-z0-9%._:-]{8,}", raw):
+        return {"sessionid": raw}
+    return {}
+
+
+def is_instagram_story(url: str) -> bool:
+    return "/stories/" in urlparse(url).path.lower()
+
+
+def login_required_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "log in" in msg or "login required" in msg or "cookies-from-browser" in msg
+
+
 def instagram_cookiefile(tmpdir: Path) -> str | None:
-    if not INSTAGRAM_SESSIONID:
+    cookies = load_ig_cookies()
+    sessionid = cookies.get("sessionid")
+    if not sessionid:
         return None
+    lines = ["# Netscape HTTP Cookie File"]
+    for name in ("sessionid", "ds_user_id", "csrftoken"):
+        value = cookies.get(name)
+        if value:
+            lines.append(f".instagram.com\tTRUE\t/\tTRUE\t1999999999\t{name}\t{value}")
     path = tmpdir / "ig_cookies.txt"
-    path.write_text(
-        "# Netscape HTTP Cookie File\n"
-        ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\t"
-        f"{INSTAGRAM_SESSIONID}\n",
-        encoding="utf-8",
-    )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return str(path)
 
 
@@ -168,6 +243,15 @@ def ydl_base_opts(outtmpl: str, extra: dict | None = None) -> dict:
         opts["format"] = "b[ext=mp4]/b"
     if extra:
         opts.update(extra)
+    return opts
+
+
+def apply_instagram_auth(opts: dict) -> dict:
+    ig_user = os.getenv("INSTAGRAM_USERNAME", "").strip()
+    ig_pass = os.getenv("INSTAGRAM_PASSWORD", "").strip()
+    if ig_user and ig_pass:
+        opts["username"] = ig_user
+        opts["password"] = ig_pass
     return opts
 
 
@@ -317,29 +401,92 @@ def http_save(url: str, dest: Path, referer: str) -> Path | None:
     return None
 
 
-def pick_instagram_media(entry: dict) -> str | None:
-    formats = [f for f in (entry.get("formats") or []) if f.get("url")]
-    videos = [
-        f
-        for f in formats
-        if f.get("vcodec") not in (None, "none") or (f.get("ext") or "") in {"mp4", "webm", "mov"}
+def merge_video_audio(video: Path, audio: Path, dest: Path) -> Path | None:
+    if not FFMPEG:
+        return None
+    cmd = [
+        FFMPEG,
+        "-y",
+        "-i",
+        str(video),
+        "-i",
+        str(audio),
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        str(dest),
     ]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=120, check=True)
+        if dest.exists() and dest.stat().st_size > 0:
+            return dest
+    except Exception as exc:
+        log.warning("audio merge failed: %s", exc)
+    return None
+
+
+def _is_video_fmt(fmt: dict) -> bool:
+    return fmt.get("vcodec") not in (None, "none")
+
+
+def _is_audio_fmt(fmt: dict) -> bool:
+    return fmt.get("acodec") not in (None, "none")
+
+
+def save_instagram_entry(entry: dict, folder: Path, index: int, page_url: str) -> Path | None:
+    formats = [f for f in (entry.get("formats") or []) if f.get("url")]
+    muxed = [f for f in formats if _is_video_fmt(f) and _is_audio_fmt(f)]
+    videos = [f for f in formats if _is_video_fmt(f)]
+    audios = [f for f in formats if _is_audio_fmt(f) and not _is_video_fmt(f)]
+
+    if videos and audios and FFMPEG:
+        best_v = max(videos, key=lambda f: (f.get("height") or 0, f.get("width") or 0, f.get("tbr") or 0))
+        best_a = max(audios, key=lambda f: (f.get("abr") or f.get("tbr") or 0, f.get("filesize") or 0))
+        vpath = http_save(best_v["url"], folder / f"ig_{index}_v", page_url)
+        apath = http_save(best_a["url"], folder / f"ig_{index}_a", page_url)
+        if vpath and apath:
+            merged = merge_video_audio(vpath, apath, folder / f"ig_{index}.mp4")
+            if merged:
+                vpath.unlink(missing_ok=True)
+                apath.unlink(missing_ok=True)
+                return merged
+        if vpath and muxed:
+            best_m = max(muxed, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+            return http_save(best_m["url"], folder / f"ig_{index}", page_url)
+        return vpath
+
+    if muxed:
+        best = max(muxed, key=lambda f: (f.get("height") or 0, f.get("width") or 0, f.get("tbr") or 0))
+        return http_save(best["url"], folder / f"ig_{index}", page_url)
+
+    ext = (entry.get("ext") or "").lower()
+    if entry.get("url") and ext in {"mp4", "webm", "mov", "m4v"}:
+        return http_save(entry["url"], folder / f"ig_{index}", page_url)
+
     if videos:
-        best = max(
-            videos,
-            key=lambda f: (f.get("height") or 0, f.get("width") or 0, f.get("tbr") or 0),
-        )
-        return best["url"]
-    if entry.get("url") and (entry.get("ext") or "") in {"mp4", "webm", "mov", "m4v"}:
-        return entry["url"]
+        best_v = max(videos, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+        return http_save(best_v["url"], folder / f"ig_{index}", page_url)
+
     thumbs = [t for t in (entry.get("thumbnails") or []) if t.get("url")]
     if thumbs:
         best_t = max(
             thumbs,
             key=lambda t: ((t.get("height") or 0) * (t.get("width") or 0), t.get("id") or ""),
         )
-        return best_t["url"]
-    return entry.get("url")
+        return http_save(best_t["url"], folder / f"ig_{index}", page_url)
+    if entry.get("url"):
+        return http_save(entry["url"], folder / f"ig_{index}", page_url)
+    return None
 
 
 def instagram_direct_download(url: str, folder: Path) -> tuple[list[Path], str]:
@@ -352,6 +499,7 @@ def instagram_direct_download(url: str, folder: Path) -> tuple[list[Path], str]:
     cookiefile = instagram_cookiefile(folder)
     if cookiefile:
         opts["cookiefile"] = cookiefile
+    apply_instagram_auth(opts)
 
     with YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -360,22 +508,20 @@ def instagram_direct_download(url: str, folder: Path) -> tuple[list[Path], str]:
     if info:
         title = (info.get("title") or info.get("description") or "")[:200]
 
-    jobs: list[tuple[int, str]] = []
-    for i, entry in enumerate(walk_entries(info)):
-        if not title:
-            title = (entry.get("title") or "")[:200]
-        media_url = pick_instagram_media(entry)
-        if media_url:
-            jobs.append((i, media_url))
-
+    entries = list(walk_entries(info))
     files: list[Path] = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futs = [pool.submit(http_save, media_url, folder / f"ig_{i}", url) for i, media_url in jobs]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(save_instagram_entry, entry, folder, i, url)
+            for i, entry in enumerate(entries)
+        ]
         for fut in futs:
             saved = fut.result()
             if saved:
                 files.append(saved)
     files.sort(key=lambda p: p.name)
+    if not title and entries:
+        title = (entries[0].get("title") or "")[:200]
     return files, title
 
 
@@ -396,6 +542,7 @@ def _run_ydl(url: str, folder: Path, extra: dict | None = None) -> tuple[list[Pa
         opts.pop("format", None)
         opts["ignore_no_formats_error"] = True
         opts["writethumbnail"] = True
+        apply_instagram_auth(opts)
 
     title = ""
     with YoutubeDL(opts) as ydl:
@@ -429,8 +576,33 @@ def instagram_strategies(folder: Path) -> list[tuple[str, dict]]:
     return strategies
 
 
+def has_instagram_login() -> bool:
+    return bool(
+        load_ig_cookies().get("sessionid")
+        or (
+            os.getenv("INSTAGRAM_USERNAME", "").strip()
+            and os.getenv("INSTAGRAM_PASSWORD", "").strip()
+        )
+    )
+
+
 def download_url(url: str, folder: Path) -> tuple[list[Path], str]:
     if is_instagram(url):
+        cookiefile = instagram_cookiefile(folder)
+        if is_instagram_story(url) and not has_instagram_login():
+            raise InstagramLoginNeeded()
+        extra = {}
+        if cookiefile:
+            extra["cookiefile"] = cookiefile
+        try:
+            files, title = _run_ydl(url, folder / "ig_auth", extra or None)
+            if files:
+                log.info("Instagram downloaded via yt-dlp auth")
+                return files, title
+        except Exception as exc:
+            log.warning("Instagram auth download failed: %s", exc)
+            if is_instagram_story(url) and login_required_error(exc):
+                raise InstagramLoginNeeded() from exc
         try:
             files, title = instagram_direct_download(url, folder / "ig")
             if files:
@@ -438,6 +610,8 @@ def download_url(url: str, folder: Path) -> tuple[list[Path], str]:
                 return files, title
         except Exception as exc:
             log.warning("Instagram direct failed: %s", exc)
+            if login_required_error(exc):
+                raise InstagramLoginNeeded() from exc
         last_err: Exception | None = None
         for name, extra in instagram_strategies(folder):
             sub = folder / name
@@ -450,6 +624,8 @@ def download_url(url: str, folder: Path) -> tuple[list[Path], str]:
             except Exception as exc:
                 last_err = exc
                 log.warning("Instagram strategy %s failed: %s", name, exc)
+                if login_required_error(exc):
+                    raise InstagramLoginNeeded() from exc
         if last_err:
             raise last_err
         return [], ""
@@ -464,6 +640,27 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await start(update, context)
+
+
+async def cookie_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    parts = (update.message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await update.message.reply_text(STORY_LOGIN_TEXT, parse_mode=ParseMode.HTML)
+        return
+    parsed = parse_cookie_blob(parts[1])
+    if not parsed.get("sessionid"):
+        await update.message.reply_text(
+            "sessionid topilmadi. Namuna:\n<code>/cookie SIZNING_SESSIONID</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    save_ig_cookies(parsed)
+    await update.message.reply_text(
+        "Instagram cookie saqlandi. Endi story linkini yuboring.\n"
+        "Xavfsizlik uchun /cookie xabaringizni o‘chirib tashlang."
+    )
 
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
@@ -578,7 +775,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             with tempfile.TemporaryDirectory(prefix="vidbot_") as raw_tmp:
                 tmp = Path(raw_tmp)
-                limit = 120 if is_youtube(url) else 60
+                limit = 120 if is_youtube(url) else (90 if is_instagram_story(url) else 60)
                 files, title = await asyncio.wait_for(
                     asyncio.to_thread(download_url, url, tmp),
                     timeout=limit,
@@ -594,11 +791,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                         await status.delete()
                     except Exception:
                         pass
+        except InstagramLoginNeeded:
+            if status:
+                try:
+                    await status.delete()
+                except Exception:
+                    pass
+            await update.message.reply_text(STORY_LOGIN_TEXT, parse_mode=ParseMode.HTML)
         except asyncio.TimeoutError:
             await set_status("Juda sekin yuklandi. Linkni qayta yuboring.")
         except DownloadError as exc:
             log.warning("yt-dlp error for %s: %s", url, exc)
-            await set_status(f"Yuklab bo'lmadi:\n{str(exc)[:400]}")
+            if login_required_error(exc):
+                if status:
+                    try:
+                        await status.delete()
+                    except Exception:
+                        pass
+                await update.message.reply_text(STORY_LOGIN_TEXT, parse_mode=ParseMode.HTML)
+            else:
+                await set_status(f"Yuklab bo'lmadi:\n{str(exc)[:400]}")
         except Exception as exc:
             log.exception("download failed")
             await set_status(f"Xatolik: {exc}")
@@ -606,7 +818,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     err = context.error
-    if isinstance(err, (TimedOut, NetworkError)):
+    if isinstance(err, (TimedOut, NetworkError, Conflict)):
         log.warning("Telegram tarmoq: %s", err)
         return
     log.exception("Handler xato", exc_info=err)
@@ -685,6 +897,9 @@ def main() -> None:
         log.warning("ffmpeg topilmadi — YouTube yuqori sifat (video+audio merge) ishlamasligi mumkin")
     else:
         log.info("ffmpeg: %s", FFMPEG)
+    load_ig_cookies()
+    if _ig_cookies.get("sessionid"):
+        log.info("Instagram cookie topildi")
 
     port = int(os.getenv("PORT") or "0")
     hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
@@ -705,6 +920,7 @@ def main() -> None:
         )
         app.add_handler(CommandHandler("start", start))
         app.add_handler(CommandHandler("help", help_cmd))
+        app.add_handler(CommandHandler("cookie", cookie_cmd))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
         app.add_error_handler(on_error)
         log.info("Bot ishga tushdi")

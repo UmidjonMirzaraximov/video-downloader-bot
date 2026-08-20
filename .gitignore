@@ -4,6 +4,8 @@ __pycache__/
 downloads/
 test_dl/
 ig_test/
+data/
+ig_login.py
 *.mp4
 *.mkv
 *.webm
