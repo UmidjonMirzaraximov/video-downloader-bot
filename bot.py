@@ -23,9 +23,6 @@ from telegram import InputMediaPhoto, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
-from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadError
-
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -71,7 +68,13 @@ STORY_LOGIN_TEXT = (
 )
 
 
+_ffmpeg_cache: str | None | bool = False
+
+
 def ffmpeg_exe() -> str | None:
+    global _ffmpeg_cache
+    if _ffmpeg_cache is not False:
+        return _ffmpeg_cache  # type: ignore[return-value]
     bundled = None
     try:
         import imageio_ffmpeg
@@ -79,7 +82,8 @@ def ffmpeg_exe() -> str | None:
         bundled = imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
         bundled = None
-    return bundled or shutil.which("ffmpeg")
+    _ffmpeg_cache = bundled or shutil.which("ffmpeg")
+    return _ffmpeg_cache
 
 
 def deno_exe() -> str | None:
@@ -96,9 +100,6 @@ def deno_exe() -> str | None:
         if p.exists():
             return str(p)
     return None
-
-
-FFMPEG = ffmpeg_exe()
 
 
 def host_of(url: str) -> str:
@@ -229,9 +230,9 @@ def ydl_base_opts(outtmpl: str, extra: dict | None = None) -> dict:
             "Accept-Language": "en-US,en;q=0.9",
         },
     }
-    if FFMPEG:
+    if ffmpeg_exe():
         # To'liq exe yo'li kerak (imageio fayli ffmpeg.exe emas)
-        opts["ffmpeg_location"] = FFMPEG
+        opts["ffmpeg_location"] = ffmpeg_exe()
         opts["merge_output_format"] = "mp4"
         opts["format"] = (
             "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/"
@@ -272,9 +273,9 @@ def probe_media(path: Path) -> dict:
     if ext in {".jpg", ".jpeg", ".png", ".webp"}:
         return info
     info["is_video"] = ext in {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
-    if not FFMPEG or not info["is_video"]:
+    if not ffmpeg_exe() or not info["is_video"]:
         return info
-    cmd = FFMPEG
+    cmd = ffmpeg_exe()
     try:
         result = subprocess.run(
             [
@@ -301,12 +302,12 @@ def probe_media(path: Path) -> dict:
 
 
 def remux_to_mp4(src: Path) -> Path:
-    if src.suffix.lower() == ".mp4" or not FFMPEG:
+    if src.suffix.lower() == ".mp4" or not ffmpeg_exe():
         return src
     dest = src.with_suffix(".mp4")
     try:
         subprocess.run(
-            [FFMPEG, "-y", "-i", str(src), "-c", "copy", "-movflags", "+faststart", str(dest)],
+            [ffmpeg_exe(), "-y", "-i", str(src), "-c", "copy", "-movflags", "+faststart", str(dest)],
             capture_output=True,
             timeout=120,
             check=True,
@@ -319,12 +320,12 @@ def remux_to_mp4(src: Path) -> Path:
 
 
 def compress_for_telegram(src: Path) -> Path | None:
-    if not FFMPEG:
+    if not ffmpeg_exe():
         return None
     dest = src.with_name(src.stem + "_tg.mp4")
     for scale in ("-2:1080", "-2:720", "-2:480"):
         cmd = [
-            FFMPEG,
+            ffmpeg_exe(),
             "-y",
             "-i",
             str(src),
@@ -402,10 +403,10 @@ def http_save(url: str, dest: Path, referer: str) -> Path | None:
 
 
 def merge_video_audio(video: Path, audio: Path, dest: Path) -> Path | None:
-    if not FFMPEG:
+    if not ffmpeg_exe():
         return None
     cmd = [
-        FFMPEG,
+        ffmpeg_exe(),
         "-y",
         "-i",
         str(video),
@@ -449,7 +450,7 @@ def save_instagram_entry(entry: dict, folder: Path, index: int, page_url: str) -
     videos = [f for f in formats if _is_video_fmt(f)]
     audios = [f for f in formats if _is_audio_fmt(f) and not _is_video_fmt(f)]
 
-    if videos and audios and FFMPEG:
+    if videos and audios and ffmpeg_exe():
         best_v = max(videos, key=lambda f: (f.get("height") or 0, f.get("width") or 0, f.get("tbr") or 0))
         best_a = max(audios, key=lambda f: (f.get("abr") or f.get("tbr") or 0, f.get("filesize") or 0))
         vpath = http_save(best_v["url"], folder / f"ig_{index}_v", page_url)
@@ -490,6 +491,8 @@ def save_instagram_entry(entry: dict, folder: Path, index: int, page_url: str) -
 
 
 def instagram_direct_download(url: str, folder: Path) -> tuple[list[Path], str]:
+    from yt_dlp import YoutubeDL
+
     folder.mkdir(parents=True, exist_ok=True)
     opts = ydl_base_opts(str(folder / "%(id)s.%(ext)s"))
     opts.pop("format", None)
@@ -526,6 +529,8 @@ def instagram_direct_download(url: str, folder: Path) -> tuple[list[Path], str]:
 
 
 def _run_ydl(url: str, folder: Path, extra: dict | None = None) -> tuple[list[Path], str]:
+    from yt_dlp import YoutubeDL
+
     outtmpl = str(folder / "%(id)s_%(autonumber)s.%(ext)s")
     opts = ydl_base_opts(outtmpl, extra)
     if is_youtube(url):
@@ -536,7 +541,7 @@ def _run_ydl(url: str, folder: Path, extra: dict | None = None) -> tuple[list[Pa
         deno = deno_exe()
         if deno:
             opts["js_runtimes"] = {"deno": {"path": deno}}
-        if not FFMPEG:
+        if not ffmpeg_exe():
             opts["format"] = "b[ext=mp4]/b"
     if is_instagram(url):
         opts.pop("format", None)
@@ -800,18 +805,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await update.message.reply_text(STORY_LOGIN_TEXT, parse_mode=ParseMode.HTML)
         except asyncio.TimeoutError:
             await set_status("Juda sekin yuklandi. Linkni qayta yuboring.")
-        except DownloadError as exc:
-            log.warning("yt-dlp error for %s: %s", url, exc)
-            if login_required_error(exc):
-                if status:
-                    try:
-                        await status.delete()
-                    except Exception:
-                        pass
-                await update.message.reply_text(STORY_LOGIN_TEXT, parse_mode=ParseMode.HTML)
-            else:
-                await set_status(f"Yuklab bo'lmadi:\n{str(exc)[:400]}")
         except Exception as exc:
+            from yt_dlp.utils import DownloadError
+
+            if isinstance(exc, DownloadError):
+                log.warning("yt-dlp error for %s: %s", url, exc)
+                if login_required_error(exc):
+                    if status:
+                        try:
+                            await status.delete()
+                        except Exception:
+                            pass
+                    await update.message.reply_text(STORY_LOGIN_TEXT, parse_mode=ParseMode.HTML)
+                else:
+                    await set_status(f"Yuklab bo'lmadi:\n{str(exc)[:400]}")
+                continue
             log.exception("download failed")
             await set_status(f"Xatolik: {exc}")
 
@@ -824,6 +832,26 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.exception("Handler xato", exc_info=err)
 
 
+async def _process_webhook_update(application: Application, update: Update) -> None:
+    try:
+        await application.process_update(update)
+    except Exception:
+        log.exception("Webhook update xato")
+
+
+async def _keep_alive(hostname: str) -> None:
+    """Render bepul rejimida server uxlab qolmasligi uchun."""
+    url = f"https://{hostname}/health"
+    while True:
+        await asyncio.sleep(14 * 60)
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                resp = await client.get(url)
+            log.info("Keep-alive ping: %s", resp.status_code)
+        except Exception as exc:
+            log.warning("Keep-alive ping xato: %s", exc)
+
+
 async def run_webhook(application: Application, port: int, hostname: str) -> None:
     from aiohttp import web
 
@@ -833,7 +861,7 @@ async def run_webhook(application: Application, port: int, hostname: str) -> Non
     await application.bot.set_webhook(
         url=webhook_url,
         allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True,
+        drop_pending_updates=False,
     )
 
     async def health(_request: web.Request) -> web.Response:
@@ -843,7 +871,7 @@ async def run_webhook(application: Application, port: int, hostname: str) -> Non
         data = await request.json()
         update = Update.de_json(data, application.bot)
         if update:
-            await application.process_update(update)
+            application.create_task(_process_webhook_update(application, update))
         return web.Response(text="ok")
 
     aio = web.Application()
@@ -853,6 +881,7 @@ async def run_webhook(application: Application, port: int, hostname: str) -> Non
     runner = web.AppRunner(aio)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", port).start()
+    application.create_task(_keep_alive(hostname))
     log.info("Webhook: %s", webhook_url)
     try:
         await asyncio.Event().wait()
@@ -887,16 +916,21 @@ def start_health_server() -> None:
     log.info("Health server port %s", port)
 
 
+async def on_ready(application: Application) -> None:
+    log.info("Telegram bilan ulandi — /start va havolalar qabul qilinadi")
+    ffmpeg = await asyncio.to_thread(ffmpeg_exe)
+    if ffmpeg:
+        log.info("ffmpeg: %s", ffmpeg)
+    else:
+        log.warning("ffmpeg topilmadi — YouTube yuqori sifat (video+audio merge) ishlamasligi mumkin")
+
+
 def main() -> None:
     if not BOT_TOKEN or BOT_TOKEN.startswith("123456") or "your_telegram" in BOT_TOKEN:
         raise SystemExit(
             "BOT_TOKEN topilmadi. .env fayliga Telegram bot tokenini yozing.\n"
             "Namuna: BOT_TOKEN=123456789:AA...."
         )
-    if not FFMPEG:
-        log.warning("ffmpeg topilmadi — YouTube yuqori sifat (video+audio merge) ishlamasligi mumkin")
-    else:
-        log.info("ffmpeg: %s", FFMPEG)
     load_ig_cookies()
     if _ig_cookies.get("sessionid"):
         log.info("Instagram cookie topildi")
@@ -916,6 +950,8 @@ def main() -> None:
             .pool_timeout(20)
             .get_updates_connect_timeout(40)
             .get_updates_read_timeout(40)
+            .concurrent_updates(True)
+            .post_init(on_ready)
             .build()
         )
         app.add_handler(CommandHandler("start", start))
@@ -930,8 +966,9 @@ def main() -> None:
                 return
             app.run_polling(
                 allowed_updates=Update.ALL_TYPES,
-                drop_pending_updates=True,
-                bootstrap_retries=10,
+                drop_pending_updates=False,
+                bootstrap_retries=-1,
+                close_loop=False,
             )
             return
         except TimedOut:
